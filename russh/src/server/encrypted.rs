@@ -1444,7 +1444,7 @@ impl Session {
             msg::CHANNEL_CLOSE => {
                 let channel_num = map_err!(ChannelId::decode(r))?;
                 map_err!(ensure_end(r))?;
-                if !self.common.is_established_channel(channel_num) {
+                if !self.common.receive_channel_close(channel_num) {
                     return Ok(());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {
@@ -2051,6 +2051,8 @@ impl Session {
             pending_data: std::collections::VecDeque::new(),
             pending_eof: false,
             pending_close: false,
+            close_sent: false,
+            close_received: false,
         };
 
         let (channel, channel_ref) = Channel::new(

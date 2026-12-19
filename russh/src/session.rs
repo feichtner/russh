@@ -149,6 +149,16 @@ impl<C> CommonSession<C> {
             .is_some_and(|channel| channel.confirmed)
     }
 
+    /// Record the peer's first CHANNEL_CLOSE. The channel stays in the
+    /// encrypted table until our close has also been serialized, so the
+    /// protocol state remains available while a reply is deferred behind
+    /// pending data.
+    pub(crate) fn receive_channel_close(&mut self, channel: ChannelId) -> bool {
+        self.encrypted
+            .as_mut()
+            .is_some_and(|encrypted| encrypted.receive_close(channel))
+    }
+
     pub fn newkeys(&mut self, newkeys: NewKeys) {
         if let Some(ref mut enc) = self.encrypted {
             enc.exchange = Some(newkeys.exchange);
@@ -284,11 +294,39 @@ impl Encrypted {
         Ok(())
     }
 
+    pub(crate) fn receive_close(&mut self, channel: ChannelId) -> bool {
+        let Some(params) = self.channels.get_mut(&channel) else {
+            return false;
+        };
+        if !params.receive_close() {
+            return false;
+        }
+        if params.close_sent {
+            self.channels.remove(&channel);
+        }
+        true
+    }
+
     pub fn close(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-        if let Some(channel) = self.has_pending_data_mut(channel) {
-            channel.pending_close = true;
+        let Some(params) = self.channels.get_mut(&channel) else {
+            return Ok(());
+        };
+        if params.close_sent {
+            return Ok(());
+        }
+        if !params.pending_data.is_empty() {
+            params.pending_close = true;
+            return Ok(());
+        }
+
+        self.byte(channel, msg::CHANNEL_CLOSE)?;
+        let remove = if let Some(params) = self.channels.get_mut(&channel) {
+            params.close_sent = true;
+            params.close_received || !params.confirmed
         } else {
-            self.byte(channel, msg::CHANNEL_CLOSE)?;
+            false
+        };
+        if remove {
             self.channels.remove(&channel);
         }
         Ok(())
@@ -783,6 +821,8 @@ impl Encrypted {
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
                     pending_close: false,
+                    close_sent: false,
+                    close_received: false,
                 });
                 return ChannelId(self.last_channel_id.0);
             }
@@ -912,6 +952,8 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            close_sent: false,
+            close_received: false,
         }
     }
 
@@ -966,10 +1008,48 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            close_sent: false,
+            close_received: false,
         }
     }
 
     // flush_pending (single-channel path)
+
+    #[test]
+    fn close_keeps_channel_until_ack_and_serializes_once() {
+        let channel_id = ChannelId(9);
+        let mut encrypted = test_encrypted();
+        encrypted
+            .channels
+            .insert(channel_id, test_ready_channel(channel_id, 41));
+
+        encrypted.close(channel_id).unwrap();
+        encrypted.close(channel_id).unwrap();
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+        assert!(encrypted.channels[&channel_id].close_sent);
+        assert!(encrypted.channels.contains_key(&channel_id));
+
+        assert!(encrypted.receive_close(channel_id));
+        assert!(!encrypted.receive_close(channel_id));
+        assert!(!encrypted.channels.contains_key(&channel_id));
+    }
+
+    #[test]
+    fn peer_first_close_gets_one_reply_and_removes_channel() {
+        let channel_id = ChannelId(8);
+        let mut encrypted = test_encrypted();
+        encrypted
+            .channels
+            .insert(channel_id, test_ready_channel(channel_id, 40));
+
+        assert!(encrypted.receive_close(channel_id));
+        assert!(!encrypted.receive_close(channel_id));
+        encrypted.close(channel_id).unwrap();
+        encrypted.close(channel_id).unwrap();
+
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+        assert!(!encrypted.channels.contains_key(&channel_id));
+    }
 
     #[test]
     fn flush_pending_replays_deferred_eof_once() {
@@ -995,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_pending_replays_deferred_close_and_removes_channel() {
+    fn flush_pending_replays_deferred_close_until_peer_ack() {
         let channel_id = ChannelId(11);
         let mut encrypted = test_encrypted();
         encrypted
@@ -1007,6 +1087,9 @@ mod tests {
             packet_types(&encrypted.write),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+        assert!(encrypted.channels.contains_key(&channel_id));
+        assert!(encrypted.channels[&channel_id].close_sent);
+        assert!(encrypted.receive_close(channel_id));
         assert!(!encrypted.channels.contains_key(&channel_id));
     }
 
@@ -1053,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_all_pending_replays_deferred_close_and_removes_channel() {
+    fn flush_all_pending_replays_deferred_close_until_peer_ack() {
         let channel_id = ChannelId(2);
         let mut encrypted = test_encrypted();
         encrypted
@@ -1065,6 +1148,9 @@ mod tests {
             packet_types(&encrypted.write),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+        assert!(encrypted.channels.contains_key(&channel_id));
+        assert!(encrypted.channels[&channel_id].close_sent);
+        assert!(encrypted.receive_close(channel_id));
         assert!(!encrypted.channels.contains_key(&channel_id));
     }
 
@@ -1105,6 +1191,9 @@ mod tests {
             1
         );
         assert!(encrypted.channels.contains_key(&channel_a));
+        assert!(encrypted.channels.contains_key(&channel_b));
+        assert!(encrypted.channels[&channel_b].close_sent);
+        assert!(encrypted.receive_close(channel_b));
         assert!(!encrypted.channels.contains_key(&channel_b));
     }
 
@@ -1297,6 +1386,8 @@ mod tests {
             clear_packet_types(&writer.buffer().buffer),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+        assert!(encrypted.channels.contains_key(&channel_id));
+        assert!(encrypted.receive_close(channel_id));
         assert!(!encrypted.channels.contains_key(&channel_id));
     }
 
