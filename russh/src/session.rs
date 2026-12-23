@@ -159,6 +159,16 @@ impl<C> CommonSession<C> {
             .is_some_and(|channel| !channel.confirmed)
     }
 
+    /// Record the peer's first CHANNEL_CLOSE. The channel stays in the
+    /// encrypted table until our close has also been serialized, so the
+    /// protocol state remains available while a reply is deferred behind
+    /// pending data.
+    pub(crate) fn receive_channel_close(&mut self, channel: ChannelId) -> bool {
+        self.encrypted
+            .as_mut()
+            .is_some_and(|encrypted| encrypted.receive_close(channel))
+    }
+
     pub fn newkeys(&mut self, newkeys: NewKeys) {
         if let Some(ref mut enc) = self.encrypted {
             enc.exchange = Some(newkeys.exchange);
@@ -294,18 +304,62 @@ impl Encrypted {
         Ok(())
     }
 
+    pub(crate) fn receive_close(&mut self, channel: ChannelId) -> bool {
+        let Some(params) = self.channels.get_mut(&channel) else {
+            return false;
+        };
+        if !params.receive_close() {
+            return false;
+        }
+        if params.close_sent {
+            self.channels.remove(&channel);
+        }
+        true
+    }
+
     pub fn close(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-        if let Some(channel) = self.has_pending_data_mut(channel) {
-            channel.pending_close = true;
+        let Some(params) = self.channels.get_mut(&channel) else {
+            return Ok(());
+        };
+        if params.close_sent {
+            return Ok(());
+        }
+        if !params.pending_data.is_empty() {
+            params.pending_close = true;
+            return Ok(());
+        }
+
+        self.byte(channel, msg::CHANNEL_CLOSE)?;
+        let remove = if let Some(params) = self.channels.get_mut(&channel) {
+            params.close_sent = true;
+            params.close_received || !params.confirmed
         } else {
-            self.byte(channel, msg::CHANNEL_CLOSE)?;
+            false
+        };
+        if remove {
             self.channels.remove(&channel);
         }
         Ok(())
     }
 
+    /// Answer the peer's CHANNEL_CLOSE.
+    ///
+    /// - We already serialized our CLOSE: the peer's CLOSE is the ack, so the
+    ///   channel goes away without a second CHANNEL_CLOSE.
+    /// - Otherwise (peer closed first, or our close is still deferred behind
+    ///   queued output): a closed peer sends no more WINDOW_ADJUST, so the
+    ///   queue can never drain. Drop it and the deferred controls, reply with
+    ///   exactly one CHANNEL_CLOSE and remove the channel.
     pub(crate) fn close_from_peer(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
-        self.byte(channel, msg::CHANNEL_CLOSE)?;
+        let Some(params) = self.channels.get_mut(&channel) else {
+            return Ok(());
+        };
+        if !params.close_sent {
+            params.pending_data.clear();
+            params.pending_eof = false;
+            params.pending_close = false;
+            self.byte(channel, msg::CHANNEL_CLOSE)?;
+        }
         self.channels.remove(&channel);
         Ok(())
     }
@@ -799,6 +853,8 @@ impl Encrypted {
                     pending_data: std::collections::VecDeque::new(),
                     pending_eof: false,
                     pending_close: false,
+                    close_sent: false,
+                    close_received: false,
                 });
                 return ChannelId(self.last_channel_id.0);
             }
@@ -928,6 +984,8 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            close_sent: false,
+            close_received: false,
         }
     }
 
@@ -982,10 +1040,105 @@ mod tests {
             pending_data: VecDeque::from([(Bytes::from_static(b"hello"), None, 0)]),
             pending_eof,
             pending_close,
+            close_sent: false,
+            close_received: false,
         }
     }
 
     // flush_pending (single-channel path)
+
+    #[test]
+    fn close_keeps_channel_until_ack_and_serializes_once() {
+        let channel_id = ChannelId(9);
+        let mut encrypted = test_encrypted();
+        encrypted
+            .channels
+            .insert(channel_id, test_ready_channel(channel_id, 41));
+
+        encrypted.close(channel_id).unwrap();
+        encrypted.close(channel_id).unwrap();
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+        assert!(encrypted.channels[&channel_id].close_sent);
+        assert!(encrypted.channels.contains_key(&channel_id));
+
+        assert!(encrypted.receive_close(channel_id));
+        assert!(!encrypted.receive_close(channel_id));
+        assert!(!encrypted.channels.contains_key(&channel_id));
+
+        // The handler answers the peer's CLOSE via close_from_peer; our
+        // CLOSE already went out, so no second frame may be written.
+        encrypted.close_from_peer(channel_id).unwrap();
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+    }
+
+    #[test]
+    fn close_from_peer_after_local_close_sent_writes_no_second_close() {
+        let channel_id = ChannelId(12);
+        let mut encrypted = test_encrypted();
+        encrypted
+            .channels
+            .insert(channel_id, test_ready_channel(channel_id, 43));
+
+        encrypted.close(channel_id).unwrap();
+        assert!(encrypted.channels[&channel_id].close_sent);
+        // close_from_peer must check close_sent itself, not rely on
+        // receive_close having removed the channel first.
+        encrypted.close_from_peer(channel_id).unwrap();
+
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+        assert!(!encrypted.channels.contains_key(&channel_id));
+    }
+
+    #[test]
+    fn local_pending_close_then_peer_close_drops_queue_and_closes_once() {
+        let channel_id = ChannelId(13);
+        let mut encrypted = test_encrypted();
+        // Peer window of 0: queued output can never drain.
+        encrypted
+            .channels
+            .insert(channel_id, test_channel_windowed(channel_id, 44, 0, false, false));
+
+        encrypted.eof(channel_id).unwrap();
+        encrypted.close(channel_id).unwrap();
+        {
+            let params = &encrypted.channels[&channel_id];
+            assert!(params.pending_close);
+            assert!(params.pending_eof);
+            assert!(!params.close_sent);
+        }
+        assert!(packet_types(&encrypted.write).is_empty());
+
+        assert!(encrypted.receive_close(channel_id));
+        // Deferred, so receive_close keeps the channel for the reply.
+        assert!(encrypted.channels.contains_key(&channel_id));
+        encrypted.close_from_peer(channel_id).unwrap();
+
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+        assert!(!encrypted.channels.contains_key(&channel_id));
+        assert!(!encrypted.has_pending_data(channel_id));
+
+        // A late local close or flush must not emit anything more.
+        encrypted.close(channel_id).unwrap();
+        encrypted.flush_all_pending().unwrap();
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+    }
+
+    #[test]
+    fn peer_first_close_gets_one_reply_and_removes_channel() {
+        let channel_id = ChannelId(8);
+        let mut encrypted = test_encrypted();
+        encrypted
+            .channels
+            .insert(channel_id, test_ready_channel(channel_id, 40));
+
+        assert!(encrypted.receive_close(channel_id));
+        assert!(!encrypted.receive_close(channel_id));
+        encrypted.close(channel_id).unwrap();
+        encrypted.close(channel_id).unwrap();
+
+        assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
+        assert!(!encrypted.channels.contains_key(&channel_id));
+    }
 
     #[test]
     fn flush_pending_replays_deferred_eof_once() {
@@ -1011,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_pending_replays_deferred_close_and_removes_channel() {
+    fn flush_pending_replays_deferred_close_until_peer_ack() {
         let channel_id = ChannelId(11);
         let mut encrypted = test_encrypted();
         encrypted
@@ -1023,6 +1176,9 @@ mod tests {
             packet_types(&encrypted.write),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+        assert!(encrypted.channels.contains_key(&channel_id));
+        assert!(encrypted.channels[&channel_id].close_sent);
+        assert!(encrypted.receive_close(channel_id));
         assert!(!encrypted.channels.contains_key(&channel_id));
     }
 
@@ -1069,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_all_pending_replays_deferred_close_and_removes_channel() {
+    fn flush_all_pending_replays_deferred_close_until_peer_ack() {
         let channel_id = ChannelId(2);
         let mut encrypted = test_encrypted();
         encrypted
@@ -1081,6 +1237,9 @@ mod tests {
             packet_types(&encrypted.write),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+        assert!(encrypted.channels.contains_key(&channel_id));
+        assert!(encrypted.channels[&channel_id].close_sent);
+        assert!(encrypted.receive_close(channel_id));
         assert!(!encrypted.channels.contains_key(&channel_id));
     }
 
@@ -1121,6 +1280,9 @@ mod tests {
             1
         );
         assert!(encrypted.channels.contains_key(&channel_a));
+        assert!(encrypted.channels.contains_key(&channel_b));
+        assert!(encrypted.channels[&channel_b].close_sent);
+        assert!(encrypted.receive_close(channel_b));
         assert!(!encrypted.channels.contains_key(&channel_b));
     }
 
@@ -1313,6 +1475,8 @@ mod tests {
             clear_packet_types(&writer.buffer().buffer),
             vec![msg::CHANNEL_DATA, msg::CHANNEL_EOF, msg::CHANNEL_CLOSE]
         );
+        assert!(encrypted.channels.contains_key(&channel_id));
+        assert!(encrypted.receive_close(channel_id));
         assert!(!encrypted.channels.contains_key(&channel_id));
     }
 

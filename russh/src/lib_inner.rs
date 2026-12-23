@@ -512,6 +512,10 @@ pub(crate) struct ChannelParams {
     pending_data: std::collections::VecDeque<(bytes::Bytes, Option<u32>, usize)>,
     pending_eof: bool,
     pending_close: bool,
+    /// We have serialized CHANNEL_CLOSE for this channel.
+    close_sent: bool,
+    /// The peer has sent CHANNEL_CLOSE for this channel.
+    close_received: bool,
 }
 
 impl ChannelParams {
@@ -527,6 +531,14 @@ impl ChannelParams {
             std::mem::take(&mut self.pending_eof),
             std::mem::take(&mut self.pending_close),
         )
+    }
+
+    pub(crate) fn receive_close(&mut self) -> bool {
+        if !self.confirmed || self.close_received {
+            return false;
+        }
+        self.close_received = true;
+        true
     }
 }
 
