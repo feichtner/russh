@@ -542,6 +542,27 @@ impl ChannelParams {
     }
 }
 
+/// Channel lookup for code that writes a frame on the channel.
+///
+/// RFC 4254 §5.3: once we have sent CHANNEL_CLOSE we must not send anything
+/// else on that channel. A channel whose close is serialized stays in the map
+/// until the peer's CLOSE acknowledges it, so every local writer goes through
+/// `writable` / `writable_mut` and treats a closed channel like a missing one.
+pub(crate) trait WritableChannels {
+    fn writable(&self, id: &ChannelId) -> Option<&ChannelParams>;
+    fn writable_mut(&mut self, id: &ChannelId) -> Option<&mut ChannelParams>;
+}
+
+impl WritableChannels for std::collections::HashMap<ChannelId, ChannelParams> {
+    fn writable(&self, id: &ChannelId) -> Option<&ChannelParams> {
+        self.get(id).filter(|c| !c.close_sent)
+    }
+
+    fn writable_mut(&mut self, id: &ChannelId) -> Option<&mut ChannelParams> {
+        self.get_mut(id).filter(|c| !c.close_sent)
+    }
+}
+
 pub(crate) async fn flush_or_timeout<W: AsyncWrite + Unpin>(
     writer: &mut sshbuffer::PacketWriter,
     stream: &mut W,

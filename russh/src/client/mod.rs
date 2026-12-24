@@ -2224,6 +2224,122 @@ mod tests {
         (session, sender, reply_receiver)
     }
 
+    fn confirmed_channel(id: ChannelId, recipient_channel: u32) -> crate::ChannelParams {
+        crate::ChannelParams {
+            recipient_channel,
+            sender_channel: id,
+            recipient_window_size: 1024,
+            sender_window_size: 1024,
+            recipient_maximum_packet_size: 1024,
+            sender_maximum_packet_size: 1024,
+            confirmed: true,
+            wants_reply: false,
+            pending_data: std::collections::VecDeque::new(),
+            pending_eof: false,
+            pending_close: false,
+            close_sent: false,
+            close_received: false,
+        }
+    }
+
+    fn write_types(buf: &[u8]) -> Vec<u8> {
+        let mut types = Vec::new();
+        let mut cursor = 0;
+        while cursor + 5 <= buf.len() {
+            let len = u32::from_be_bytes(buf[cursor..cursor + 4].try_into().unwrap());
+            types.push(buf[cursor + 4]);
+            cursor += 4 + len as usize;
+        }
+        types
+    }
+
+    /// RFC 4254 §5.3: after our CHANNEL_CLOSE is serialized, and while the
+    /// channel still waits for the server's CLOSE, no channel request may
+    /// follow it. The open sibling proves each request still goes out.
+    #[test]
+    fn client_channel_requests_after_close_sent_are_dropped() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        let closed = ChannelId(31);
+        let open = ChannelId(32);
+        {
+            let enc = session.common.encrypted.as_mut().unwrap();
+            enc.state = EncryptedState::Authenticated;
+            enc.channels.insert(closed, confirmed_channel(closed, 61));
+            enc.channels.insert(open, confirmed_channel(open, 62));
+        }
+        session.close(closed).unwrap();
+        let after_close = session.common.encrypted.as_ref().unwrap().write.len();
+
+        let requests = |session: &mut Session, id: ChannelId| {
+            session
+                .request_pty(id, false, "xterm", 80, 24, 0, 0, &[])
+                .unwrap();
+            session
+                .request_x11(id, false, false, "MIT-MAGIC-COOKIE-1", "00", 0)
+                .unwrap();
+            session.set_env(id, false, "K", "V").unwrap();
+            session.request_shell(false, id).unwrap();
+            session.exec(id, false, b"true").unwrap();
+            session.signal(id, Sig::TERM).unwrap();
+            session.request_subsystem(false, id, "sftp").unwrap();
+            session.window_change(id, 80, 24, 0, 0).unwrap();
+            session.agent_forward(id, false).unwrap();
+            session.eof(id).unwrap();
+        };
+
+        requests(&mut session, closed);
+        let enc = session.common.encrypted.as_ref().unwrap();
+        assert!(enc.channels[&closed].close_sent);
+        assert_eq!(enc.write.len(), after_close);
+
+        requests(&mut session, open);
+        let enc = session.common.encrypted.as_ref().unwrap();
+        let mut expected = vec![msg::CHANNEL_REQUEST; 9];
+        expected.push(msg::CHANNEL_EOF);
+        assert_eq!(write_types(&enc.write[after_close..]), expected);
+    }
+
+    /// The server can still send channel requests that want a reply while
+    /// our CLOSE is in flight. The client must not answer them on a
+    /// close_sent channel: no keepalive SUCCESS, no unknown-request FAILURE.
+    #[tokio::test]
+    async fn client_replies_to_server_requests_after_close_sent_are_dropped() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        let closed = ChannelId(33);
+        let open = ChannelId(34);
+        {
+            let enc = session.common.encrypted.as_mut().unwrap();
+            enc.state = EncryptedState::Authenticated;
+            enc.channels.insert(closed, confirmed_channel(closed, 63));
+            enc.channels.insert(open, confirmed_channel(open, 64));
+        }
+        session.close(closed).unwrap();
+        let after_close = session.common.encrypted.as_ref().unwrap().write.len();
+
+        for id in [closed, open] {
+            for req in ["keepalive@openssh.com", "x-unknown@example.invalid"] {
+                let mut packet = vec![msg::CHANNEL_REQUEST];
+                id.0.encode(&mut packet).unwrap();
+                req.encode(&mut packet).unwrap();
+                1u8.encode(&mut packet).unwrap();
+                session
+                    .process_packet(&mut TestHandler, &packet)
+                    .await
+                    .unwrap();
+            }
+            if id == closed {
+                let enc = session.common.encrypted.as_ref().unwrap();
+                assert!(enc.channels[&closed].close_sent);
+                assert_eq!(enc.write.len(), after_close);
+            }
+        }
+        let enc = session.common.encrypted.as_ref().unwrap();
+        assert_eq!(
+            write_types(&enc.write[after_close..]),
+            vec![msg::CHANNEL_SUCCESS, msg::CHANNEL_FAILURE]
+        );
+    }
+
     const HOSTKEYS_SESSION_ID: &[u8] = b"hostkeys-session-id";
 
     /// An authenticated session with one outstanding `hostkeys-prove-00` request.

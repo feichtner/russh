@@ -31,7 +31,8 @@ use crate::kex::dh::groups::DhGroup;
 use crate::kex::{KexAlgorithm, KexAlgorithmImplementor};
 use crate::sshbuffer::PacketWriter;
 use crate::{
-    ChannelId, ChannelParams, CryptoVec, Disconnect, Limits, auth, cipher, mac, msg, negotiation,
+    ChannelId, ChannelParams, CryptoVec, Disconnect, Limits, WritableChannels, auth, cipher, mac,
+    msg, negotiation,
 };
 
 #[derive(Debug)]
@@ -286,7 +287,7 @@ impl<C> CommonSession<C> {
 
 impl Encrypted {
     pub fn byte(&mut self, channel: ChannelId, msg: u8) -> Result<(), crate::Error> {
-        if let Some(channel) = self.channels.get(&channel) {
+        if let Some(channel) = self.channels.writable(&channel) {
             push_packet!(self.write, {
                 self.write.push(msg);
                 channel.recipient_channel.encode(&mut self.write)?;
@@ -378,7 +379,7 @@ impl Encrypted {
         data: &[u8],
         target: u32,
     ) -> Result<bool, crate::Error> {
-        if let Some(channel) = self.channels.get_mut(&channel) {
+        if let Some(channel) = self.channels.writable_mut(&channel) {
             trace!(
                 "adjust_window_size, channel = {}, size = {},",
                 channel.sender_channel, target
@@ -666,7 +667,7 @@ impl Encrypted {
         is_rekeying: bool,
     ) -> Result<(), crate::Error> {
         let buf0 = buf0.into();
-        if let Some(channel) = self.channels.get_mut(&channel) {
+        if let Some(channel) = self.channels.writable_mut(&channel) {
             assert!(channel.confirmed);
             if !channel.pending_data.is_empty() || is_rekeying {
                 channel.pending_data.push_back((buf0, None, 0));
@@ -690,7 +691,7 @@ impl Encrypted {
         is_rekeying: bool,
     ) -> Result<(), crate::Error> {
         let buf0 = buf0.into();
-        if let Some(channel) = self.channels.get_mut(&channel) {
+        if let Some(channel) = self.channels.writable_mut(&channel) {
             assert!(channel.confirmed);
             if !channel.pending_data.is_empty() || is_rekeying {
                 channel.pending_data.push_back((buf0, None, 0));
@@ -719,7 +720,7 @@ impl Encrypted {
         is_rekeying: bool,
     ) -> Result<(), crate::Error> {
         let buf0 = buf0.into();
-        if let Some(channel) = self.channels.get_mut(&channel) {
+        if let Some(channel) = self.channels.writable_mut(&channel) {
             assert!(channel.confirmed);
             if !channel.pending_data.is_empty() || is_rekeying {
                 channel.pending_data.push_back((buf0, Some(ext), 0));
@@ -742,7 +743,7 @@ impl Encrypted {
         is_rekeying: bool,
     ) -> Result<(), crate::Error> {
         let buf0 = buf0.into();
-        if let Some(channel) = self.channels.get_mut(&channel) {
+        if let Some(channel) = self.channels.writable_mut(&channel) {
             assert!(channel.confirmed);
             if !channel.pending_data.is_empty() || is_rekeying {
                 channel.pending_data.push_back((buf0, Some(ext), 0));
@@ -1087,6 +1088,62 @@ mod tests {
 
         assert_eq!(packet_types(&encrypted.write), vec![msg::CHANNEL_CLOSE]);
         assert!(!encrypted.channels.contains_key(&channel_id));
+    }
+
+    /// RFC 4254 §5.3: after our CHANNEL_CLOSE is serialized, and before the
+    /// peer's CLOSE removes the channel, no data, EOF or window frame may follow.
+    /// The open sibling proves each writer still works on a live channel.
+    #[test]
+    fn data_and_control_writers_emit_nothing_after_close_sent() {
+        let closed = ChannelId(14);
+        let open = ChannelId(15);
+        let mut encrypted = test_encrypted();
+        encrypted
+            .channels
+            .insert(closed, test_ready_channel(closed, 45));
+        encrypted
+            .channels
+            .insert(open, test_ready_channel(open, 46));
+        encrypted.close(closed).unwrap();
+        assert!(encrypted.channels[&closed].close_sent);
+        assert!(encrypted.channels.contains_key(&closed));
+        let mut writer = PacketWriter::clear();
+
+        for id in [closed, open] {
+            encrypted.data(id, Bytes::from_static(b"d"), false).unwrap();
+            encrypted
+                .extended_data(id, 1, Bytes::from_static(b"e"), false)
+                .unwrap();
+            encrypted.eof(id).unwrap();
+            let adjusted = encrypted.adjust_window_size(id, b"", u32::MAX).unwrap();
+            assert_eq!(adjusted, id == open);
+        }
+        assert_eq!(
+            packet_types(&encrypted.write),
+            vec![
+                msg::CHANNEL_CLOSE,
+                msg::CHANNEL_DATA,
+                msg::CHANNEL_EXTENDED_DATA,
+                msg::CHANNEL_EOF,
+                msg::CHANNEL_WINDOW_ADJUST,
+            ]
+        );
+
+        encrypted.write.clear();
+        for id in [closed, open] {
+            encrypted
+                .data_with_writer(&mut writer, id, Bytes::from_static(b"d"), false)
+                .unwrap();
+            encrypted
+                .extended_data_with_writer(&mut writer, id, 1, Bytes::from_static(b"e"), false)
+                .unwrap();
+        }
+        assert_eq!(
+            clear_packet_types(&writer.buffer().buffer),
+            vec![msg::CHANNEL_DATA, msg::CHANNEL_EXTENDED_DATA]
+        );
+        assert!(encrypted.write.is_empty());
+        assert!(!encrypted.has_pending_data(closed));
     }
 
     #[test]

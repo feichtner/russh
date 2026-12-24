@@ -14,7 +14,7 @@ use super::*;
 use crate::channels::{Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf};
 use crate::helpers::NameList;
 use crate::kex::{EXTENSION_SUPPORT_AS_CLIENT, KexCause, SessionKexState};
-use crate::{ChannelOpenFailure, map_err, msg};
+use crate::{ChannelOpenFailure, WritableChannels, map_err, msg};
 
 /// A connected server session. This type is unique to a client.
 #[derive(Debug)]
@@ -1061,7 +1061,7 @@ impl Session {
     /// client expects an answer).
     pub fn channel_success(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get_mut(&channel)
+            && let Some(channel) = enc.channels.writable_mut(&channel)
         {
             assert!(channel.confirmed);
             if channel.wants_reply {
@@ -1079,7 +1079,7 @@ impl Session {
     /// Send a "failure" reply to a global request.
     pub fn channel_failure(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get_mut(&channel)
+            && let Some(channel) = enc.channels.writable_mut(&channel)
         {
             assert!(channel.confirmed);
             if channel.wants_reply {
@@ -1217,7 +1217,7 @@ impl Session {
         client_can_do: bool,
     ) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = enc.channels.writable(&channel)
         {
             assert!(channel.confirmed);
             push_packet!(enc.write, {
@@ -1269,7 +1269,7 @@ impl Session {
         exit_status: u32,
     ) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = enc.channels.writable(&channel)
         {
             assert!(channel.confirmed);
             push_packet!(enc.write, {
@@ -1294,7 +1294,7 @@ impl Session {
         language_tag: &str,
     ) -> Result<(), Error> {
         if let Some(ref mut enc) = self.common.encrypted
-            && let Some(channel) = enc.channels.get(&channel)
+            && let Some(channel) = enc.channels.writable(&channel)
         {
             assert!(channel.confirmed);
             push_packet!(enc.write, {
@@ -1693,6 +1693,88 @@ mod tests {
         buffer.buffer.extend_from_slice(&[0; 5]);
         buffer.buffer.extend_from_slice(&compressed);
         buffer
+    }
+
+    fn confirmed_channel(id: ChannelId, recipient_channel: u32) -> ChannelParams {
+        ChannelParams {
+            recipient_channel,
+            sender_channel: id,
+            recipient_window_size: 1024,
+            sender_window_size: 1024,
+            recipient_maximum_packet_size: 1024,
+            sender_maximum_packet_size: 1024,
+            confirmed: true,
+            wants_reply: true,
+            pending_data: VecDeque::new(),
+            pending_eof: false,
+            pending_close: false,
+            close_sent: false,
+            close_received: false,
+        }
+    }
+
+    fn write_types(buf: &[u8]) -> Vec<u8> {
+        let mut types = Vec::new();
+        let mut cursor = 0;
+        while cursor + 5 <= buf.len() {
+            let len = u32::from_be_bytes(buf[cursor..cursor + 4].try_into().unwrap()) as usize;
+            types.push(buf[cursor + 4]);
+            cursor += 4 + len;
+        }
+        types
+    }
+
+    /// RFC 4254 §5.3: once our CHANNEL_CLOSE is serialized, channel replies,
+    /// channel requests and data must not follow it, even though the channel
+    /// stays in the map until the client's CLOSE arrives.
+    #[test]
+    fn server_channel_frames_after_close_sent_are_dropped() {
+        let mut session = authenticated_session();
+        let closed = ChannelId(21);
+        let open = ChannelId(22);
+        {
+            let enc = session.common.encrypted.as_mut().unwrap();
+            enc.channels.insert(closed, confirmed_channel(closed, 51));
+            enc.channels.insert(open, confirmed_channel(open, 52));
+        }
+        session.close(closed).unwrap();
+        session.close(closed).unwrap();
+
+        for id in [closed, open] {
+            session.channel_success(id).unwrap();
+            // channel_success consumed the open channel's reply slot.
+            let enc = session.common.encrypted.as_mut().unwrap();
+            enc.channels.get_mut(&id).unwrap().wants_reply = true;
+            session.channel_failure(id).unwrap();
+            session.xon_xoff_request(id, true).unwrap();
+            session.exit_status_request(id, 0).unwrap();
+            session
+                .exit_signal_request(id, Sig::TERM, false, "", "")
+                .unwrap();
+            session.eof(id).unwrap();
+        }
+        let enc = session.common.encrypted.as_ref().unwrap();
+        assert!(enc.channels[&closed].close_sent);
+        assert_eq!(
+            write_types(&enc.write),
+            vec![
+                msg::CHANNEL_CLOSE,
+                msg::CHANNEL_SUCCESS,
+                msg::CHANNEL_FAILURE,
+                msg::CHANNEL_REQUEST,
+                msg::CHANNEL_REQUEST,
+                msg::CHANNEL_REQUEST,
+                msg::CHANNEL_EOF,
+            ]
+        );
+
+        let before = session.common.packet_writer.buffer().buffer.len();
+        session.data(closed, b"late".to_vec()).unwrap();
+        session.extended_data(closed, 1, b"late".to_vec()).unwrap();
+        assert_eq!(session.common.packet_writer.buffer().buffer.len(), before);
+        let enc = session.common.encrypted.as_ref().unwrap();
+        assert_eq!(write_types(&enc.write).len(), 7);
+        assert!(!session.has_pending_data(closed));
     }
 
     #[tokio::test]

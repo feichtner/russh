@@ -30,7 +30,7 @@ use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, e
 use crate::session::{Encrypted, EncryptedState, GlobalRequestResponse};
 use crate::{
     Channel, ChannelId, ChannelMsg, ChannelOpenFailure, ChannelParams, CryptoVec, Error, MethodSet,
-    Sig, auth, map_err, msg,
+    Sig, WritableChannels, auth, map_err, msg,
 };
 
 /// Checks a `hostkeys-prove-00@openssh.com` reply: one signature per requested
@@ -743,7 +743,7 @@ impl Session {
                             if let Some(ref mut enc) = self.common.encrypted {
                                 trace!("Received channel keep alive message: {req:?}",);
                                 self.common.wants_reply = false;
-                                if let Some(ch) = enc.channels.get(&channel_num) {
+                                if let Some(ch) = enc.channels.writable(&channel_num) {
                                     push_packet!(enc.write, {
                                         map_err!(msg::CHANNEL_SUCCESS.encode(&mut enc.write))?;
                                         map_err!(ch.recipient_channel.encode(&mut enc.write))?;
@@ -761,7 +761,7 @@ impl Session {
                             && let Some(ref mut enc) = self.common.encrypted
                         {
                             self.common.wants_reply = false;
-                            if let Some(ch) = enc.channels.get(&channel_num) {
+                            if let Some(ch) = enc.channels.writable(&channel_num) {
                                 push_packet!(enc.write, {
                                     map_err!(msg::CHANNEL_FAILURE.encode(&mut enc.write))?;
                                     map_err!(ch.recipient_channel.encode(&mut enc.write))?;
